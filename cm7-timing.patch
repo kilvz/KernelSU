@@ -1,5 +1,5 @@
 diff --git a/kernel/hook/syscall_hook_manager.c b/kernel/hook/syscall_hook_manager.c
-index c11eb9d..33196e1 100644
+index c11eb9d..fc15352 100644
 --- a/kernel/hook/syscall_hook_manager.c
 +++ b/kernel/hook/syscall_hook_manager.c
 @@ -13,6 +13,8 @@
@@ -27,7 +27,7 @@ index c11eb9d..33196e1 100644
 +    if (!ksu_has_syscall_hook(id))
 +        return false;
 +    if (id == __NR_faccessat)
-+        return ksu_is_allow_uid_for_current(current_uid().val);
++        return ksu_is_allow_uid_for_current_fast(current_uid().val);
 +    return true;
 +}
 +
@@ -62,3 +62,84 @@ index c11eb9d..33196e1 100644
      ksu_unregister_syscall_hook(__NR_faccessat);
  
      ksu_syscall_hook_exit();
+diff --git a/kernel/policy/allowlist.c b/kernel/policy/allowlist.c
+index 0aa3c5f..997fe54 100644
+--- a/kernel/policy/allowlist.c
++++ b/kernel/policy/allowlist.c
+@@ -67,6 +67,15 @@ struct perm_data {
+ static DEFINE_HASHTABLE(allow_list, ALLOW_LIST_BITS);
+ static u16 allow_list_count = 0;
+ 
++#define KSU_FAST_UID_MAX 20000
++static u8 ksu_fast_allow_uids[KSU_FAST_UID_MAX];
++
++static inline void ksu_fast_allow_update(uid_t uid, bool allow)
++{
++    if (uid >= 10000 && uid < KSU_FAST_UID_MAX)
++        WRITE_ONCE(ksu_fast_allow_uids[uid], allow ? 1 : 0);
++}
++
+ #define KERNEL_SU_ALLOWLIST "/data/adb/ksu/.allowlist"
+ 
+ void ksu_persistent_allow_list(void);
+@@ -250,6 +259,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+             }
+             kref_init(&np->ref);
+             memcpy(&np->profile, profile, sizeof(*profile));
++            ksu_fast_allow_update(np->profile.curr_uid, np->profile.allow_su);
+             changed = profile->curr_uid != KSU_APP_PROFILE_PRESERVE_UID && !uid_policy_equal(&p->profile, profile);
+             hlist_replace_rcu(&p->list, &np->list);
+             put_perm_data(p);
+@@ -273,6 +283,7 @@ int ksu_set_app_profile(struct app_profile *profile)
+ 
+     kref_init(&np->ref);
+     memcpy(&np->profile, profile, sizeof(*profile));
++            ksu_fast_allow_update(np->profile.curr_uid, np->profile.allow_su);
+     if (profile->allow_su) {
+         pr_info("set root profile, key: %s, uid: %d, gid: %d, context: %s\n", profile->key, profile->curr_uid,
+                 profile->rp_config.profile.gid, profile->rp_config.profile.selinux_domain);
+@@ -347,6 +358,16 @@ bool __ksu_is_allow_uid_for_current(uid_t uid)
+     return ksu_is_uid_granted_root(uid);
+ }
+ 
++bool ksu_is_allow_uid_for_current_fast(uid_t uid)
++{
++    if (likely(uid >= 10000 && uid < KSU_FAST_UID_MAX)) {
++        if (unlikely(is_uid_manager(uid)))
++            return true;
++        return READ_ONCE(ksu_fast_allow_uids[uid]) != 0;
++    }
++    return __ksu_is_allow_uid_for_current(uid);
++}
++
+ bool ksu_uid_should_umount(uid_t uid)
+ {
+     if (likely(ksu_is_manager_appid_valid()) && unlikely(ksu_get_manager_appid() == uid % PER_USER_RANGE)) {
+@@ -665,6 +686,7 @@ void ksu_prune_allowlist(bool (*is_uid_valid)(uid_t, char *, void *), void *data
+             hlist_del_rcu(&np->list);
+             put_perm_data(np);
+             --allow_list_count;
++            ksu_fast_allow_update(uid, false);
+         }
+     }
+     if (modified)
+@@ -693,6 +715,7 @@ void __exit ksu_allowlist_exit(void)
+     mutex_lock(&ksu_uid_policy_mutex);
+     hash_for_each_safe (allow_list, i, tmp, np, list) {
+         hlist_del(&np->list);
++        ksu_fast_allow_update(np->profile.curr_uid, false);
+         put_perm_data(np);
+     }
+     mutex_unlock(&ksu_uid_policy_mutex);
+diff --git a/kernel/policy/allowlist.h b/kernel/policy/allowlist.h
+index 41a0e0c..c1d2eca 100644
+--- a/kernel/policy/allowlist.h
++++ b/kernel/policy/allowlist.h
+@@ -33,6 +33,7 @@ bool ksu_is_uid_granted_root(uid_t uid);
+ // ksu_is_uid_granted_root() plus extra restrictions on current, e.g. shell
+ // may have to descend from adbd or a ksu domain process
+ bool __ksu_is_allow_uid_for_current(uid_t uid);
++bool ksu_is_allow_uid_for_current_fast(uid_t uid);
+ #define ksu_is_allow_uid_for_current(uid) unlikely(__ksu_is_allow_uid_for_current(uid))
+ 
+ bool ksu_get_allow_list(int *array, u16 length, u16 *out_length, u16 *out_total, bool allow);
